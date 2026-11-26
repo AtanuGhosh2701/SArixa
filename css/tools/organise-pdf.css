@@ -2012,13 +2012,13 @@ input:-webkit-autofill:active {
     left: 0;
     right: 0;
     bottom: 0;
-    background: transparent;
-    z-index: 100005;
+    background: rgba(0, 0, 0, 0.35);
+    z-index: 100119 !important;
     display: none;
 }
 
 .canva-picker-panel {
-    position: absolute;
+    position: fixed;
     display: none;
     flex-direction: column;
     align-items: center;
@@ -2026,12 +2026,60 @@ input:-webkit-autofill:active {
     width: 260px;
     padding: 20px;
     background: #01201d;
-    border: 1px solid var(--accent-primary);
+    border: 1.5px solid var(--accent-primary);
     border-radius: 12px;
-    box-shadow: 0 15px 40px rgba(0, 0, 0, 0.9);
-    z-index: 100006;
+    box-shadow: 0 15px 40px rgba(0, 0, 0, 0.95);
+    z-index: 100120 !important;
 }
 
+/* Watermark Modal Visible Scrollbar & "More Options Below" Floating Pill */
+#wm-settings-panel {
+    scrollbar-width: thin;
+    scrollbar-color: var(--accent-primary) rgba(0, 0, 0, 0.35);
+}
+
+#wm-settings-panel::-webkit-scrollbar {
+    width: 8px;
+}
+
+#wm-settings-panel::-webkit-scrollbar-track {
+    background: rgba(0, 0, 0, 0.35);
+    border-radius: 8px;
+}
+
+#wm-settings-panel::-webkit-scrollbar-thumb {
+    background: var(--accent-primary);
+    border-radius: 8px;
+}
+
+.wm-scroll-more-hint {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    margin: -34px auto 14px auto;
+    padding: 7px 16px;
+    background: linear-gradient(135deg, #00e676, #00c853);
+    color: #003c2f;
+    font-size: 0.82rem;
+    font-weight: 800;
+    border: none;
+    border-radius: 20px;
+    cursor: pointer;
+    position: relative;
+    z-index: 80;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.75), 0 0 12px rgba(0, 230, 118, 0.45);
+    animation: wmHintBounce 1.6s infinite ease-in-out;
+}
+
+.wm-scroll-more-hint.visible {
+    display: inline-flex;
+}
+
+@keyframes wmHintBounce {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-4px); }
+}
 .panel-header {
     display: flex;
     justify-content: space-between;

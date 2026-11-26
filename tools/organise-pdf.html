@@ -120,6 +120,12 @@
                         Reset All
                     </button>
 
+                    <!-- Delete Selected Pages -->
+                    <button type="button" id="global-delete-btn" class="btn-secondary" style="color: var(--accent-secondary); border-color: var(--accent-secondary); opacity: 0.55;" title="Delete Selected Pages" aria-label="Delete Selected Pages">
+                        <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>
+                        Delete <span id="global-delete-count" class="selected-count-pill">0</span>
+                    </button>
+
                     <!-- Select All Pages Checkbox -->
                     <label class="toggle-group select-all-box" for="select-all-pages-toggle" style="cursor: pointer; max-width: 210px;">
                         <div style="display: flex; align-items: center; gap: 8px;">
@@ -470,7 +476,7 @@
             <button type="button" id="close-batch-resize-modal-x" class="modal-top-close-btn" title="Close" aria-label="Close Resize Page Settings">&times;</button>
             <h3 style="color: var(--accent-primary); margin-top: 0; margin-bottom: 6px;">Resize Page(s)</h3>
             <p id="batch-resize-target-hint" style="color: var(--text-sub); font-size: 0.85rem; margin-bottom: 18px;">
-                Centers each page inside the chosen size by adding equal margins around it.
+                Fits each selected page inside the chosen size without stretching or cropping.
             </p>
 
             <div class="settings-group" style="display: grid; grid-template-columns: 1fr; gap: 16px; margin: 0 0 20px 0; padding: 16px;">
@@ -480,10 +486,45 @@
                         <option value="original">Original Size (Remove Resize)</option>
                         <option value="A4">A4 (210 × 297 mm)</option>
                         <option value="A3">A3 (297 × 420 mm)</option>
-                        <option value="Letter">Letter (8.5 × 11 in)</option>
-                        <option value="Legal">Legal (8.5 × 14 in)</option>
-                        <option value="Square">Square (1 : 1)</option>
+                        <option value="Letter">Letter (215.9 × 279.4 mm)</option>
+                        <option value="Square">Square (210 × 210 mm)</option>
+                        <option value="Legal">Legal (215.9 × 355.6 mm)</option>
+                        <option value="Custom">Custom Size</option>
                     </select>
+                </div>
+
+                <div class="setting-item" id="batch-resize-custom-item" style="display: none;">
+                    <label for="batch-resize-custom-w">Custom Width × Height:</label>
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                        <input type="number" id="batch-resize-custom-w" min="0" step="any" value="210" aria-label="Custom Page Width" style="flex: 1; min-width: 70px;">
+                        <span style="color: var(--text-sub);">×</span>
+                        <input type="number" id="batch-resize-custom-h" min="0" step="any" value="297" aria-label="Custom Page Height" style="flex: 1; min-width: 70px;">
+                        <select id="batch-resize-custom-unit" aria-label="Custom Size Unit" style="width: 80px;">
+                            <option value="mm" selected>mm</option>
+                            <option value="in">in</option>
+                            <option value="pt">pt</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="setting-item">
+                    <label for="batch-resize-orientation-select">Orientation:</label>
+                    <select id="batch-resize-orientation-select" aria-label="Select Page Orientation">
+                        <option value="portrait" selected>Portrait</option>
+                        <option value="landscape">Landscape</option>
+                    </select>
+                </div>
+
+                <div class="setting-item">
+                    <label>Margins (minimum clear spacing):</label>
+                    <div style="display: flex; align-items: center; gap: 12px; margin-top: 6px;">
+                        <label class="switch" title="Enable Margins">
+                            <input type="checkbox" id="batch-resize-margin-toggle" aria-label="Enable Margins">
+                            <span class="slider round"></span>
+                        </label>
+                        <input type="number" id="batch-resize-margin-input" min="0" step="0.5" value="10" aria-label="Margin Value in Millimetres" style="width: 80px; flex: 0 0 auto;" disabled>
+                        <span id="batch-resize-margin-label" style="font-size: 0.85rem; color: var(--text-sub);">Margins Off</span>
+                    </div>
                 </div>
 
                 <div class="setting-item">
@@ -493,7 +534,8 @@
                             <input type="checkbox" id="batch-resize-bg-toggle" checked aria-label="Toggle Margin Solid Background Color">
                             <span class="slider round"></span>
                         </label>
-                        <input type="color" id="batch-resize-color-input" value="#FFFFFF" aria-label="Margin Fill Color" style="width: 42px; height: 34px; border: 1px solid var(--accent-primary); border-radius: 6px; background: transparent; cursor: pointer; padding: 2px;">
+                        <input type="hidden" id="batch-resize-color-input" value="#FFFFFF">
+                        <button id="batch-resize-color-trigger-btn" type="button" class="toolbar-color-trigger" aria-label="Margin Fill Color" style="background-color: #FFFFFF; margin-top: 0;"></button>
                         <span id="batch-resize-bg-label" style="font-size: 0.85rem; color: var(--text-sub);">Solid Color (#FFFFFF)</span>
                     </div>
                 </div>
@@ -658,15 +700,18 @@
                 <div class="toolbar-control-wrapper">
                     <span class="control-label">Font</span>
                     <select id="format-font" class="toolbar-select font-select" aria-label="Text Font Family">
-                        <option value="Arial" style="font-family: Arial;">Arial</option>
-                        <option value="Times New Roman" style="font-family: 'Times New Roman';">Times New Roman</option>
-                        <option value="Courier New" style="font-family: 'Courier New';">Courier</option>
-                        <option value="Verdana" style="font-family: Verdana;">Verdana</option>
-                        <option value="Georgia" style="font-family: Georgia;">Georgia</option>
-                        <option value="Palatino" style="font-family: Palatino;">Palatino</option>
-                        <option value="Comic Sans MS" style="font-family: 'Comic Sans MS';">Comic Sans</option>
-                        <option value="Trebuchet MS" style="font-family: 'Trebuchet MS';">Trebuchet MS</option>
-                        <option value="Impact" style="font-family: Impact;">Impact</option>
+                        <option value="Arial" style="font-family: Arial, Helvetica, 'Liberation Sans', sans-serif;">Arial</option>
+                        <option value="Times New Roman" style="font-family: 'Times New Roman', Times, 'Liberation Serif', serif;">Times New Roman</option>
+                        <option value="Courier New" style="font-family: 'Courier New', Courier, 'Liberation Mono', monospace;">Courier New</option>
+                        <option value="Montserrat" style="font-family: 'Montserrat', Arial, sans-serif;">Montserrat</option>
+                        <option value="Playfair Display" style="font-family: 'Playfair Display', Georgia, serif;">Playfair Display</option>
+                        <option value="Roboto Mono" style="font-family: 'Roboto Mono', 'Courier New', monospace;">Roboto Mono</option>
+                        <option value="Oswald" style="font-family: 'Oswald', Impact, sans-serif;">Oswald</option>
+                        <option value="Bebas Neue" style="font-family: 'Bebas Neue', Impact, sans-serif;">Bebas Neue</option>
+                        <option value="Pacifico" style="font-family: 'Pacifico', cursive;">Pacifico</option>
+                        <option value="Dancing Script" style="font-family: 'Dancing Script', cursive;">Dancing Script</option>
+                        <option value="Caveat" style="font-family: 'Caveat', cursive;">Caveat</option>
+                        <option value="Comic Neue" style="font-family: 'Comic Neue', 'Comic Sans MS', cursive;">Comic Neue</option>
                     </select>
                 </div>
                 
@@ -715,6 +760,14 @@
                     <div class="toolbar-input-group">
                         <input type="number" id="format-line-gap" class="toolbar-num-input" value="1.2" step="0.1" aria-label="Line Spacing" style="width: 45px; margin: 0;">
                         <div class="slider-popup hidden"><input type="range" id="slider-line-gap" min="0.5" max="3" step="0.1" value="1.2" aria-label="Line Spacing Slider"></div>
+                    </div>
+                </div>
+
+                <div class="toolbar-control-wrapper">
+                    <span class="control-label">Text Opacity</span>
+                    <div class="toolbar-input-group">
+                        <input type="number" id="format-text-opacity" class="toolbar-num-input" value="100" min="0" max="100" aria-label="Text Opacity" style="width: 45px; margin: 0;">
+                        <div class="slider-popup hidden"><input type="range" id="slider-text-opacity" min="0" max="100" value="100" aria-label="Text Opacity Slider"></div>
                     </div>
                 </div>
 
@@ -768,7 +821,7 @@
                 </div>
 
                 <div class="toolbar-control-wrapper bg-option-item hidden">
-                    <span class="control-label">Opacity</span>
+                    <span class="control-label">Bg Opacity</span>
                     <div class="toolbar-input-group">
                         <svg viewBox="0 0 24 24" width="16" height="16" stroke="var(--text-bright)" stroke-width="2" fill="none" style="margin-right: 2px;" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 2a10 10 0 0 0 0 20z" fill="currentColor"></path></svg>
                         <input type="number" id="format-bg-opacity" class="toolbar-num-input" value="100" min="0" max="100" aria-label="Textbox Background Opacity" style="width:35px; margin:0;">
@@ -1128,7 +1181,7 @@
     <div id="page-remove-popup" class="popup-overlay hidden">
         <div class="popup-content">
             <h3 style="color: var(--accent-secondary); margin-bottom: 10px;">⚠️ Remove Page(s)?</h3>
-            <p style="color: var(--text-main); font-size: 0.95rem; margin-bottom: 20px;">Are you sure you want to completely remove the selected page(s) from the PDF?</p>
+            <p id="page-remove-desc" style="color: var(--text-main); font-size: 0.95rem; margin-bottom: 20px;">Are you sure you want to completely remove the selected page(s) from the PDF?</p>
             <div style="display: flex; gap: 12px; width: 100%;">
                 <button type="button" id="btn-cancel-page-remove" class="popup-btn popup-btn-green" style="margin: 0; flex: 1;">Cancel</button>
                 <button type="button" id="btn-confirm-page-remove" class="popup-btn popup-btn-red" style="margin: 0; flex: 1;">Remove</button>

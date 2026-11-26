@@ -469,12 +469,103 @@ const initOrganisePdfTool = () => {
     let marginBaseRawH = 0;
     let marginsInitialized = false;
 
-    const PAGE_SIZE_PRESETS = {
-        A4: [595.28, 841.89],
-        A3: [841.89, 1190.55],
-        Letter: [612, 792],
-        Legal: [612, 1008]
+    // ==========================================
+    // PAGE SIZE GEOMETRY (single source of truth for preview + export)
+    // All target page dimensions are PDF points. 1 mm = 72 / 25.4 pt.
+    // ==========================================
+    const PT_PER_MM = 72 / 25.4;
+    const PT_PER_IN = 72;
+    const PAGE_SIZE_PRESETS_MM = {
+        A4: [210, 297],
+        A3: [297, 420],
+        Letter: [215.9, 279.4],
+        Legal: [215.9, 355.6]
     };
+    // Portrait [short, long] in PDF points, derived from the exact millimetre values
+    const PAGE_SIZE_PRESETS = {};
+    Object.keys(PAGE_SIZE_PRESETS_MM).forEach(k => {
+        PAGE_SIZE_PRESETS[k] = [PAGE_SIZE_PRESETS_MM[k][0] * PT_PER_MM, PAGE_SIZE_PRESETS_MM[k][1] * PT_PER_MM];
+    });
+    const SQUARE_SIDE_PT = 210 * PT_PER_MM;
+    const CUSTOM_PAGE_MIN_PT = 5 * PT_PER_MM;   // 5 mm
+    const CUSTOM_PAGE_MAX_PT = 14400;           // PDF spec practical limit (200 in)
+    const DEFAULT_PAGE_MARGIN_MM = 10;
+    const MAX_MARGIN_FRACTION = 0.4;            // margin can never exceed 40% of the shorter page side
+
+    // Resolves preset + orientation (+ custom size) to the final target page [width, height] in points.
+    // Presets are stored portrait (short x long); orientation is applied exactly once here.
+    function resolveTargetPageDims(cfg) {
+        if (!cfg) return null;
+        if (cfg.preset === 'Square') return [SQUARE_SIDE_PT, SQUARE_SIDE_PT];
+        let a, b;
+        if (cfg.preset === 'Custom') {
+            a = cfg.customW; b = cfg.customH;
+        } else if (PAGE_SIZE_PRESETS[cfg.preset]) {
+            a = PAGE_SIZE_PRESETS[cfg.preset][0]; b = PAGE_SIZE_PRESETS[cfg.preset][1];
+        } else {
+            return null;
+        }
+        if (!isFinite(a) || !isFinite(b) || a <= 0 || b <= 0) return null;
+        const shortSide = Math.min(a, b), longSide = Math.max(a, b);
+        return cfg.orientation === 'landscape' ? [longSide, shortSide] : [shortSide, longSide];
+    }
+
+    // Uniform, aspect-ratio preserving fit of a source (srcW x srcH) into a target page, centred, honouring a minimum margin.
+    function fitContentToTarget(srcW, srcH, targetW, targetH, marginPt) {
+        const maxMargin = Math.min(targetW, targetH) * MAX_MARGIN_FRACTION;
+        const margin = Math.min(Math.max(0, marginPt || 0), maxMargin);
+        const availableWidth = targetW - 2 * margin;
+        const availableHeight = targetH - 2 * margin;
+        const sw = srcW > 0 ? srcW : 1, sh = srcH > 0 ? srcH : 1;
+        const scale = Math.min(availableWidth / sw, availableHeight / sh);
+        const contentWidth = sw * scale;
+        const contentHeight = sh * scale;
+        return {
+            targetW, targetH, margin, scale,
+            contentWidth, contentHeight,
+            x: margin + (availableWidth - contentWidth) / 2,
+            y: margin + (availableHeight - contentHeight) / 2
+        };
+    }
+
+    // Full layout: target page + fitted content rectangle for a given source and Page Size config.
+    function computePageLayout(srcW, srcH, cfg) {
+        const dims = resolveTargetPageDims(cfg);
+        if (!dims) return null;
+        const f = fitContentToTarget(srcW, srcH, dims[0], dims[1], cfg.marginEnabled ? cfg.marginPt : 0);
+        f.preset = cfg.preset;
+        f.orientation = dims[0] > dims[1] ? 'landscape' : (dims[0] < dims[1] ? 'portrait' : 'square');
+        return f;
+    }
+
+    // Padding (in SOURCE units) that, once the whole page is uniformly scaled by layout.scale, yields exactly the target page.
+    function layoutToSourcePadding(layout, srcW, srcH) {
+        const padX = Math.max(0, (layout.targetW / layout.scale - srcW) / 2);
+        const padY = Math.max(0, (layout.targetH / layout.scale - srcH) / 2);
+        return { padX, padY };
+    }
+
+    // Compact record persisted on page.margins so preview/export/rotation all derive from the same numbers
+    function makeLayoutRecord(layout) {
+        return { preset: layout.preset, orientation: layout.orientation, targetW: layout.targetW, targetH: layout.targetH, marginPt: layout.margin };
+    }
+
+    // Dropdown labels: every standard size is shown in millimetres and follows the selected orientation
+    function formatMmValue(v) { return String(Math.round(v * 10) / 10); }
+    function getPageSizeOptionLabel(preset, orientation) {
+        if (preset === 'Square') return `Square (${formatMmValue(210)} \u00D7 ${formatMmValue(210)} mm)`;
+        const mm = PAGE_SIZE_PRESETS_MM[preset];
+        if (!mm) return null;
+        const land = orientation === 'landscape';
+        return `${preset} (${formatMmValue(land ? mm[1] : mm[0])} \u00D7 ${formatMmValue(land ? mm[0] : mm[1])} mm)`;
+    }
+    function refreshPageSizeOptionLabels(selectEl, orientation) {
+        if (!selectEl) return;
+        Array.from(selectEl.options).forEach(opt => {
+            const text = getPageSizeOptionLabel(opt.value, orientation);
+            if (text) opt.textContent = text;
+        });
+    }
 
     // LRU Thumbnail Cache & ObjectURL Lifecycle Manager
     const ThumbnailCacheManager = (() => {
@@ -634,6 +725,51 @@ const initOrganisePdfTool = () => {
     })();
 
     // Bounded Lazy Thumbnail Render Queue & IntersectionObserver
+    // Visual margins are stored in the rotated (visual) frame; thumbnails are drawn unrotated, so map them back
+    function getRawFrameMargins(stateObj) {
+        const m = stateObj.margins || {};
+        let t = m.top || 0, r = m.right || 0, b = m.bottom || 0, l = m.left || 0;
+        const steps = ((Math.round((stateObj.visualRotation || 0) / 90) % 4) + 4) % 4;
+        for (let i = 0; i < (4 - steps) % 4; i++) {
+            const nt = l, nr = t, nb = r, nl = b;
+            t = nt; r = nr; b = nb; l = nl;
+        }
+        return { t, r, b, l };
+    }
+
+    function getCardMarginSig(stateObj) {
+        const m = stateObj && stateObj.margins;
+        if (!m || !hasActiveMargins(m)) return '';
+        const r = getRawFrameMargins(stateObj);
+        return [r.t, r.r, r.b, r.l].map(v => Math.round(v * 10)).join(',') + '|' + (m.hasBg === false ? 'x' : (m.color || '#FFFFFF')) + '|' + Math.round(stateObj.pageWidth || 0) + 'x' + Math.round(stateObj.pageHeight || 0);
+    }
+
+    // Draws the page inside its target page (white/colour margins) so cards show the real Page Size + orientation
+    function applyCardPageFrame(canvas, stateObj, wrapper) {
+        const sig = getCardMarginSig(stateObj);
+        if (wrapper) wrapper.dataset.marginSig = sig;
+        if (!sig) return;
+        const m = stateObj.margins;
+        const pw = stateObj.pageWidth, ph = stateObj.pageHeight;
+        if (!(pw > 0 && ph > 0) || canvas.width < 2 || canvas.height < 2) return;
+        const raw = getRawFrameMargins(stateObj);
+        const sx = canvas.width / pw, sy = canvas.height / ph;
+        const L = raw.l * sx, R = raw.r * sx, T = raw.t * sy, B = raw.b * sy;
+        const totalW = canvas.width + L + R, totalH = canvas.height + T + B;
+        // Never let the framed thumbnail grow larger than the original thumbnail (low-end device memory)
+        const f = Math.min(1, Math.max(canvas.width, canvas.height) / Math.max(totalW, totalH));
+        const tmp = document.createElement('canvas');
+        tmp.width = canvas.width; tmp.height = canvas.height;
+        tmp.getContext('2d').drawImage(canvas, 0, 0);
+        const outW = Math.max(1, Math.round(totalW * f)), outH = Math.max(1, Math.round(totalH * f));
+        canvas.width = outW; canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, outW, outH);
+        if (m.hasBg !== false) { ctx.fillStyle = m.color || '#FFFFFF'; ctx.fillRect(0, 0, outW, outH); }
+        ctx.drawImage(tmp, 0, 0, tmp.width, tmp.height, L * f, T * f, tmp.width * f, tmp.height * f);
+        tmp.width = 1; tmp.height = 1;
+    }
+
     const ThumbnailRenderQueue = (() => {
         const queue = [];
         const queuedIds = new Set();
@@ -712,6 +848,7 @@ const initOrganisePdfTool = () => {
                         const ctx = canvas.getContext('2d');
                         ctx.clearRect(0, 0, canvas.width, canvas.height);
                         ctx.drawImage(img, 0, 0);
+                        applyCardPageFrame(canvas, stateObj, wrapper);
                         wrapper.dataset.thumbRendered = 'true';
                         ThumbnailCacheManager.touch(pageId, imgUrl);
                         resolve();
@@ -733,6 +870,7 @@ const initOrganisePdfTool = () => {
                     const unscaled = page.getViewport({ scale: 1 });
                     stateObj.pageWidth = unscaled.width;
                     stateObj.pageHeight = unscaled.height;
+                    stateObj.dimsExact = true;
 
                     const maxSide = Math.max(unscaled.width, unscaled.height, 1);
                     const targetScale = Math.min(DEVICE_PROFILE.thumbScale, DEVICE_PROFILE.maxThumbDim / maxSide);
@@ -748,6 +886,7 @@ const initOrganisePdfTool = () => {
                     const blobUrl = await canvasToBlobUrl(canvas, 'image/jpeg', DEVICE_PROFILE.thumbQuality);
                     stateObj.cacheUrl = blobUrl;
                     stateObj.rawCacheUrl = blobUrl;
+                    applyCardPageFrame(canvas, stateObj, wrapper);
                     wrapper.dataset.thumbRendered = 'true';
                     ThumbnailCacheManager.touch(pageId, blobUrl);
                 } catch (e) {
@@ -766,6 +905,7 @@ const initOrganisePdfTool = () => {
                 const ctx = canvas.getContext('2d');
                 ctx.fillStyle = '#ffffff';
                 ctx.fillRect(0, 0, canvas.width, canvas.height);
+                applyCardPageFrame(canvas, stateObj, wrapper);
                 wrapper.dataset.thumbRendered = 'true';
             }
         }
@@ -885,6 +1025,10 @@ const initOrganisePdfTool = () => {
         if (selectedCountBadge) {
             selectedCountBadge.innerText = selectedPageIds.length;
         }
+        const deleteCountEl = document.getElementById('global-delete-count');
+        if (deleteCountEl) deleteCountEl.innerText = selectedPageIds.length;
+        const deleteBtnEl = document.getElementById('global-delete-btn');
+        if (deleteBtnEl) deleteBtnEl.style.opacity = selectedPageIds.length > 0 ? '1' : '0.55';
         if (selectAllToggle) {
             selectAllToggle.checked = pagesState.length > 0 && selectedPageIds.length === pagesState.length;
         }
@@ -969,10 +1113,23 @@ const initOrganisePdfTool = () => {
         return activeTextContent;
     }
 
+    // Phones/tablets (touch as primary input): tapping a value must open its slider, never the numeric keypad.
+    // Desktop keeps the typed-number behaviour exactly as before.
+    function isTouchPhone() {
+        try { if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return true; } catch (e) {}
+        return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+    }
+
     function linkInputAndSlider(inputId, sliderId, cssProp, scaleMult = 1, unit = 'px') {
         const input = document.getElementById(inputId);
         const slider = document.getElementById(sliderId);
         if (!input || !slider) return;
+
+        const sliderOnly = isTouchPhone();
+        if (sliderOnly) {
+            input.readOnly = true;
+            input.setAttribute('inputmode', 'none');
+        }
 
         const popup = slider.parentElement;
         popup.addEventListener('click', (e) => e.stopPropagation());
@@ -981,7 +1138,26 @@ const initOrganisePdfTool = () => {
         input.parentElement.addEventListener('click', (e) => {
             if (e.target.closest('.slider-popup')) return;
             e.stopPropagation();
-            closeCustomDropupMenu();
+                        closeCustomDropupMenu();
+            if (sliderOnly) {
+                const sliderIsOpen = !popup.classList.contains('hidden');
+                if (!sliderIsOpen) {
+                    document.querySelectorAll('.slider-popup').forEach(p => p.classList.add('hidden'));
+                    popup.classList.remove('hidden');
+                    try { input.blur(); } catch (err) {}
+                } else if (input.readOnly) {
+                    input.readOnly = false;
+                    input.setAttribute('inputmode', 'decimal');
+                    input.focus();
+                    try { input.select(); } catch (err) {}
+                } else {
+                    try { input.blur(); } catch (err) {}
+                    input.readOnly = true;
+                    input.setAttribute('inputmode', 'none');
+                    popup.classList.add('hidden');
+                }
+                return;
+            }
             document.querySelectorAll('.slider-popup').forEach(p => p.classList.add('hidden'));
             popup.classList.remove('hidden');
             input.focus();
@@ -990,6 +1166,7 @@ const initOrganisePdfTool = () => {
 
         const defaultVal = slider.value;
         input.addEventListener('blur', (e) => {
+            if (sliderOnly) { input.readOnly = true; input.setAttribute('inputmode', 'none'); }
             if (e.target.value === '' || isNaN(e.target.value)) {
                 e.target.value = defaultVal; slider.value = defaultVal;
                 if (isTextEditingOpen && cssProp) updateCSS(defaultVal);
@@ -999,7 +1176,13 @@ const initOrganisePdfTool = () => {
         const updateCSS = (val) => {
             const targetContent = getActiveTextElement();
             if (targetContent && isTextEditingOpen && cssProp) {
-                if (cssProp === 'bgRadius' || cssProp === 'bgOpacity' || cssProp === 'borderWeight') {
+                if (cssProp === 'textOpacity') {
+                    const pct = Math.max(0, Math.min(100, parseFloat(val)));
+                    if (!isNaN(pct)) {
+                        targetContent.parentElement.dataset.textOpacity = String(pct);
+                        targetContent.style.opacity = String(pct / 100);
+                    }
+                } else if (cssProp === 'bgRadius' || cssProp === 'bgOpacity' || cssProp === 'borderWeight') {
                     targetContent.parentElement.dataset[cssProp] = val;
                     if (cssProp === 'borderWeight') updateBorderStyles(targetContent);
                     else updateBgStyles(targetContent);
@@ -1093,7 +1276,6 @@ const initOrganisePdfTool = () => {
         confirmTitle.innerText = title; confirmDesc.innerText = desc;
         confirmCallback = callback; confirmPopup.classList.remove('hidden');
     }
-
     // ==========================================
     // 6. PDF LOADING, DECRYPTION & LAZY THUMBNAILS
     // ==========================================
@@ -1364,7 +1546,19 @@ const initOrganisePdfTool = () => {
                     if (pid && targetWrapper.dataset.thumbRendered !== 'true') {
                         ThumbnailRenderQueue.enqueue(pid, true);
                     }
-                    targetWrapper.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    pageSearchInput.blur();
+                    const centerCardInView = (behavior) => {
+                        const rect = targetWrapper.getBoundingClientRect();
+                        const viewH = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+                        const delta = (rect.top + rect.height / 2) - (viewH / 2);
+                        if (behavior === 'smooth' || Math.abs(delta) > 3) {
+                            window.scrollTo({ top: Math.max(0, window.scrollY + delta), behavior: behavior });
+                        }
+                    };
+                    setTimeout(() => centerCardInView('smooth'), 200);
+                    // thumbnails / the selection toolbar keep changing the layout while the smooth scroll runs, so correct the final position
+                    setTimeout(() => centerCardInView('auto'), 1000);
+                    setTimeout(() => centerCardInView('auto'), 1800);
                     const card = targetWrapper.querySelector('.image-card');
                     card.classList.add('highlight-flash');
                     setTimeout(() => card.classList.remove('highlight-flash'), 1500);
@@ -1440,7 +1634,8 @@ const initOrganisePdfTool = () => {
                     pageNumber: null,
                     isEdited: false,
                     pageWidth: pW,
-                    pageHeight: pH
+                    pageHeight: pH,
+                    dimsExact: pdf.numPages <= 60
                 };
 
                 const wrapper = createCardWrapper(uniqueId, `Page`, canvas);
@@ -1469,6 +1664,7 @@ const initOrganisePdfTool = () => {
                 const hasBg = batchResizeBgToggle ? batchResizeBgToggle.checked : true;
                 const bgColor = batchResizeColorInput ? batchResizeColorInput.value.toUpperCase() : '#FFFFFF';
                 if (preset && preset !== 'original') {
+                    await ensurePageDims(newlyAddedIds.map(({ id }) => pagesState.find(p => p.id === id)).filter(Boolean));
                     newlyAddedIds.forEach(({ id }) => {
                         const st = pagesState.find(p => p.id === id);
                         if (st) {
@@ -1673,7 +1869,7 @@ const initOrganisePdfTool = () => {
         if (sortableInstance) return;
         if (!window.Sortable || !pdfGrid) return;
         sortableInstance = new Sortable(pdfGrid, {
-            animation: 150,
+            animation: DEVICE_PROFILE.isLowEnd ? 0 : 150,
             ghostClass: 'sortable-ghost',
             delay: 50,
             delayOnTouchOnly: true,
@@ -1755,6 +1951,11 @@ const initOrganisePdfTool = () => {
         if (wrapper) {
             const badge = wrapper.querySelector('.edited-badge');
             if (badge) badge.style.display = isActuallyEdited ? "block" : "none";
+            // Page Size / margins changed: redraw this card's thumbnail inside its (new) target page
+            if ((wrapper.dataset.marginSig || '') !== getCardMarginSig(stateObj)) {
+                wrapper.dataset.thumbRendered = 'false';
+                ThumbnailRenderQueue.enqueue(pageId, true);
+            }
         }
         updateDynamicLabels();
     }
@@ -1800,6 +2001,8 @@ const initOrganisePdfTool = () => {
                 ThumbnailRenderQueue.observeWrapper(wrapper);
             } else if (wrapper.dataset.thumbKey !== currentThumbKey) {
                 wrapper.dataset.thumbKey = currentThumbKey;
+                wrapper.dataset.thumbRendered = 'false';
+            } else if ((wrapper.dataset.marginSig || '') !== getCardMarginSig(stateObj)) {
                 wrapper.dataset.thumbRendered = 'false';
             }
 
@@ -1878,21 +2081,62 @@ const initOrganisePdfTool = () => {
         }
     }
 
+    // Positions any modal color picker cleanly on screen (never clipped by overflow-y:auto modals)
+    function openModalColorPickerAtTrigger(triggerBtn, panelEl, overlayEl) {
+        if (!triggerBtn || !panelEl) return;
+        if (overlayEl && overlayEl.parentElement !== document.body) {
+            document.body.appendChild(overlayEl);
+        }
+        if (panelEl.parentElement !== document.body) {
+            document.body.appendChild(panelEl);
+        }
+        if (overlayEl) {
+            overlayEl.style.display = "block";
+            overlayEl.style.zIndex = "100119";
+        }
+        panelEl.style.display = "flex";
+        panelEl.style.position = "fixed";
+        panelEl.style.zIndex = "100120";
+        panelEl.style.width = "260px";
+        panelEl.style.margin = "0";
+
+        const rect = triggerBtn.getBoundingClientRect();
+        const panelW = 260;
+        const panelH = panelEl.offsetHeight || 335;
+
+        if (window.innerWidth <= 768) {
+            panelEl.style.left = Math.max(10, Math.round((window.innerWidth - panelW) / 2)) + "px";
+            panelEl.style.top = Math.max(12, Math.round((window.innerHeight - panelH) / 2)) + "px";
+            panelEl.style.transform = "none";
+            return;
+        }
+
+        let left = rect.left + (rect.width / 2) - (panelW / 2);
+        let top = rect.bottom + 8;
+        if (left < 12) left = 12;
+        if (left + panelW > window.innerWidth - 12) left = window.innerWidth - panelW - 12;
+        if (top + panelH > window.innerHeight - 12) {
+            top = Math.max(12, rect.top - panelH - 8);
+        }
+        panelEl.style.left = Math.round(left) + "px";
+        panelEl.style.top = Math.round(top) + "px";
+        panelEl.style.transform = "none";
+    }
+
     if (fontColorSwatchBtn && fontColorPickerPanel) {
         fontColorSwatchBtn.addEventListener('click', async (e) => {
             e.stopPropagation();
             await ensureIroLoaded();
             setupWorkspaceColorPickers();
-            fontColorPickerPanel.style.display = "flex";
-            if (fontColorPopoverOverlay) fontColorPopoverOverlay.style.display = window.innerWidth <= 768 ? "block" : "none";
+            openModalColorPickerAtTrigger(fontColorSwatchBtn, fontColorPickerPanel, fontColorPopoverOverlay);
         });
-        const closeFontPicker = () => {
+        const closeFontPickerModal = () => {
             fontColorPickerPanel.style.display = "none";
             if (fontColorPopoverOverlay) fontColorPopoverOverlay.style.display = "none";
         };
-        if (fontClosePickerBtn) fontClosePickerBtn.onclick = closeFontPicker;
-        if (fontColorPopoverOverlay) fontColorPopoverOverlay.onclick = closeFontPicker;
-        if (fontColorOkBtn) fontColorOkBtn.onclick = closeFontPicker;
+        if (fontClosePickerBtn) fontClosePickerBtn.onclick = closeFontPickerModal;
+        if (fontColorPopoverOverlay) fontColorPopoverOverlay.onclick = closeFontPickerModal;
+        if (fontColorOkBtn) fontColorOkBtn.onclick = closeFontPickerModal;
         if (fontCustomHex) {
             fontCustomHex.addEventListener('input', (e) => {
                 let val = e.target.value;
@@ -1912,16 +2156,15 @@ const initOrganisePdfTool = () => {
             e.stopPropagation();
             await ensureIroLoaded();
             setupWorkspaceColorPickers();
-            wmColorPickerPanel.style.display = "flex";
-            if (wmColorPopoverOverlay) wmColorPopoverOverlay.style.display = window.innerWidth <= 768 ? "block" : "none";
+            openModalColorPickerAtTrigger(wmColorSwatchBtn, wmColorPickerPanel, wmColorPopoverOverlay);
         });
-        const closeWmPicker = () => {
+        const closeWmPickerModal = () => {
             wmColorPickerPanel.style.display = "none";
             if (wmColorPopoverOverlay) wmColorPopoverOverlay.style.display = "none";
         };
-        if (wmClosePickerBtn) wmClosePickerBtn.onclick = closeWmPicker;
-        if (wmColorPopoverOverlay) wmColorPopoverOverlay.onclick = closeWmPicker;
-        if (wmColorOkBtn) wmColorOkBtn.onclick = closeWmPicker;
+        if (wmClosePickerBtn) wmClosePickerBtn.onclick = closeWmPickerModal;
+        if (wmColorPopoverOverlay) wmColorPopoverOverlay.onclick = closeWmPickerModal;
+        if (wmColorOkBtn) wmColorOkBtn.onclick = closeWmPickerModal;
         if (wmCustomHex) {
             wmCustomHex.addEventListener('input', (e) => {
                 let val = e.target.value;
@@ -1984,8 +2227,17 @@ const initOrganisePdfTool = () => {
     const batchResizePresetSelect = document.getElementById('batch-resize-preset-select');
     const batchResizeBgToggle = document.getElementById('batch-resize-bg-toggle');
     const batchResizeColorInput = document.getElementById('batch-resize-color-input');
+    const batchResizeColorTriggerBtn = document.getElementById('batch-resize-color-trigger-btn');
     const batchResizeBgLabel = document.getElementById('batch-resize-bg-label');
     const batchResizeTargetHint = document.getElementById('batch-resize-target-hint');
+    const batchResizeOrientationSelect = document.getElementById('batch-resize-orientation-select');
+    const batchResizeCustomItem = document.getElementById('batch-resize-custom-item');
+    const batchResizeCustomW = document.getElementById('batch-resize-custom-w');
+    const batchResizeCustomH = document.getElementById('batch-resize-custom-h');
+    const batchResizeCustomUnit = document.getElementById('batch-resize-custom-unit');
+    const batchResizeMarginToggle = document.getElementById('batch-resize-margin-toggle');
+    const batchResizeMarginInput = document.getElementById('batch-resize-margin-input');
+    const batchResizeMarginLabel = document.getElementById('batch-resize-margin-label');
 
     function syncAllGearIconsVisibility() {
         if (openPageNumSettingsBtn && pageNumToggle) {
@@ -2065,6 +2317,33 @@ const initOrganisePdfTool = () => {
         document.querySelectorAll('#wm-settings-panel .wm-image-only').forEach(el => el.style.display = !isText ? 'block' : 'none');
     }
 
+    function ensureWmScrollIndicator() {
+        if (!wmSettingsPanel) return;
+        let hintBtn = document.getElementById('wm-scroll-more-hint');
+        if (!hintBtn) {
+            hintBtn = document.createElement('button');
+            hintBtn.type = 'button';
+            hintBtn.id = 'wm-scroll-more-hint';
+            hintBtn.className = 'wm-scroll-more-hint';
+            hintBtn.innerHTML = '<span>⬇ Scroll down for more options</span>';
+            wmSettingsPanel.parentElement.insertBefore(hintBtn, wmSettingsPanel.nextSibling);
+
+            hintBtn.addEventListener('click', () => {
+                wmSettingsPanel.scrollBy({ top: 220, behavior: 'smooth' });
+            });
+            wmSettingsPanel.addEventListener('scroll', updateWmScrollIndicatorVisibility, { passive: true });
+            window.addEventListener('resize', updateWmScrollIndicatorVisibility);
+        }
+        setTimeout(updateWmScrollIndicatorVisibility, 60);
+    }
+
+    function updateWmScrollIndicatorVisibility() {
+        const hintBtn = document.getElementById('wm-scroll-more-hint');
+        if (!hintBtn || !wmSettingsPanel) return;
+        const canScrollMore = (wmSettingsPanel.scrollHeight - wmSettingsPanel.scrollTop - wmSettingsPanel.clientHeight) > 14;
+        hintBtn.classList.toggle('visible', canScrollMore);
+    }
+
     function openWatermarkModal() {
         if (!wmModal) return;
         updateSelectionUI();
@@ -2072,8 +2351,9 @@ const initOrganisePdfTool = () => {
         if (wmMosaicToggle) wmMosaicToggle.dispatchEvent(new Event('change'));
         wmModal.style.zIndex = '100015';
         wmModal.classList.remove('hidden');
+        ensureWmScrollIndicator();
+        setTimeout(updateWmScrollIndicatorVisibility, 100);
     }
-
     function closeWatermarkModal() {
         if (wmModal) wmModal.classList.add('hidden');
         const anyHasWm = pagesState.some(p => p.watermark);
@@ -2289,7 +2569,10 @@ const initOrganisePdfTool = () => {
     function updateBatchResizeBgUI() {
         if (!batchResizeBgToggle || !batchResizeColorInput || !batchResizeBgLabel) return;
         const hasBg = batchResizeBgToggle.checked;
-        batchResizeColorInput.style.display = hasBg ? 'inline-block' : 'none';
+        if (batchResizeColorTriggerBtn) {
+        batchResizeColorTriggerBtn.style.display = hasBg ? 'inline-block' : 'none';
+        batchResizeColorTriggerBtn.style.backgroundColor = batchResizeColorInput.value;
+        }
         batchResizeBgLabel.innerText = hasBg
             ? `Solid Color (${batchResizeColorInput.value.toUpperCase()})`
             : 'Transparent Margin';
@@ -2298,19 +2581,61 @@ const initOrganisePdfTool = () => {
     if (batchResizeBgToggle) batchResizeBgToggle.addEventListener('change', updateBatchResizeBgUI);
     if (batchResizeColorInput) batchResizeColorInput.addEventListener('input', updateBatchResizeBgUI);
 
+    function updatePageSizeControlsUI() {
+        const preset = batchResizePresetSelect ? batchResizePresetSelect.value : 'A4';
+        refreshPageSizeOptionLabels(batchResizePresetSelect, (batchResizeOrientationSelect && batchResizeOrientationSelect.value) || 'portrait');
+        if (batchResizeCustomItem) batchResizeCustomItem.style.display = (preset === 'Custom') ? 'block' : 'none';
+        if (batchResizeOrientationSelect) {
+            const locked = (preset === 'Square' || preset === 'original');
+            batchResizeOrientationSelect.disabled = locked;
+            batchResizeOrientationSelect.style.opacity = locked ? '0.5' : '1';
+        }
+        if (batchResizeMarginInput && batchResizeMarginToggle) {
+            batchResizeMarginInput.disabled = !batchResizeMarginToggle.checked;
+            batchResizeMarginInput.style.opacity = batchResizeMarginToggle.checked ? '1' : '0.5';
+        }
+        if (batchResizeMarginLabel && batchResizeMarginToggle) {
+            batchResizeMarginLabel.innerText = batchResizeMarginToggle.checked ? 'Margins On (mm)' : 'Margins Off';
+        }
+    }
+    if (batchResizePresetSelect) batchResizePresetSelect.addEventListener('change', updatePageSizeControlsUI);
+    if (batchResizeOrientationSelect) batchResizeOrientationSelect.addEventListener('change', updatePageSizeControlsUI);
+    if (batchResizeMarginToggle) batchResizeMarginToggle.addEventListener('change', updatePageSizeControlsUI);
+    if (batchResizeCustomUnit) {
+        let prevUnit = batchResizeCustomUnit.value;
+        batchResizeCustomUnit.addEventListener('change', () => {
+            const f = { mm: PT_PER_MM, in: PT_PER_IN, pt: 1 };
+            const ratio = (f[prevUnit] || 1) / (f[batchResizeCustomUnit.value] || 1);
+            const dp = batchResizeCustomUnit.value === 'pt' ? 1 : (batchResizeCustomUnit.value === 'in' ? 3 : 1);
+            [batchResizeCustomW, batchResizeCustomH].forEach(inp => {
+                const v = parseFloat(inp && inp.value);
+                if (inp && isFinite(v)) inp.value = String(Number((v * ratio).toFixed(dp)));
+            });
+            prevUnit = batchResizeCustomUnit.value;
+        });
+    }
+
     function openBatchResizeModal() {
-        if (!batchResizeModal) return;
+        if (!batchResizeModal) return false;
+        const targetCount = getResizeTargetPages().length;
+        if (targetCount === 0) {
+            showToast('Select at least one page first. Page Size applies to selected pages only.', 'error');
+            const anyResized = pagesState.some(p => p.resize !== null);
+            if (batchResizeToggle) batchResizeToggle.checked = anyResized;
+            syncAllGearIconsVisibility();
+            return false;
+        }
         if (batchResizeTargetHint) {
-            batchResizeTargetHint.innerText = selectedPageIds.length > 0
-                ? `Centers ${selectedPageIds.length} selected page(s) inside the chosen size by adding equal margins.`
-                : `Centers all ${pagesState.length} page(s) inside the chosen size by adding equal margins.`;
+            batchResizeTargetHint.innerText = `Fits ${targetCount} selected page(s) inside the chosen size without stretching or cropping. Unselected pages keep their original size.`;
         }
         if (batchResizePresetSelect && batchResizePresetSelect.value === 'original') {
             batchResizePresetSelect.value = 'A4';
         }
+        updatePageSizeControlsUI();
         updateBatchResizeBgUI();
         batchResizeModal.style.zIndex = '100015';
         batchResizeModal.classList.remove('hidden');
+        return true;
     }
 
     function closeBatchResizeModal() {
@@ -2341,7 +2666,10 @@ const initOrganisePdfTool = () => {
                 openBatchResizeModal();
             } else {
                 saveState();
-                pagesState.forEach(p => {
+                // Turning Page Size OFF restores original size on the selected pages (or on every resized page when nothing is selected)
+                const offTargets = getResizeTargetPages();
+                const offList = offTargets.length > 0 ? offTargets : pagesState;
+                offList.forEach(p => {
                     if (p.resize) {
                         p.margins = null;
                         p.resize = null;
@@ -2354,32 +2682,100 @@ const initOrganisePdfTool = () => {
         });
     }
 
-    function applyResizePresetToSinglePage(p, preset, hasBg, bgColor) {
-        if (!p) return;
+    // Lazy-loaded PDFs (>60 pages) only know page 1's size until each thumbnail renders; read the exact size before resizing
+    async function ensurePageDims(states) {
+        let n = 0;
+        for (const p of states) {
+            if (!p || p.type !== 'original' || p.dimsExact) continue;
+            try {
+                const pdf = await getCachedPdfDoc(p.sourceIndex);
+                const page = await pdf.getPage(p.originalIndex);
+                const vp = page.getViewport({ scale: 1 });
+                p.pageWidth = vp.width;
+                p.pageHeight = vp.height;
+                p.dimsExact = true;
+                if (page.cleanup) page.cleanup();
+            } catch (e) {}
+            if (++n % 20 === 0) await yieldToMain();
+        }
+    }
+
+    // Reads + validates the Page Size controls. Returns { cfg } or { error }.
+    // presetOverride is used by the in-editor Page Size dropdown (standard presets only).
+    function readPageSizeConfigFromUI(presetOverride, orientationOverride) {
+        const preset = presetOverride || (batchResizePresetSelect ? batchResizePresetSelect.value : 'A4');
+        if (!preset || preset === 'original') return { error: 'No page size selected.' };
+        const orientSource = orientationOverride || (batchResizeOrientationSelect ? batchResizeOrientationSelect.value : 'portrait');
+        const orientation = orientSource === 'landscape' ? 'landscape' : 'portrait';
+        const cfg = { preset, orientation, customW: 0, customH: 0, marginEnabled: false, marginPt: 0 };
+
+        if (preset === 'Custom' && !presetOverride) {
+            const unit = batchResizeCustomUnit ? batchResizeCustomUnit.value : 'mm';
+            const k = unit === 'in' ? PT_PER_IN : (unit === 'pt' ? 1 : PT_PER_MM);
+            const wRaw = batchResizeCustomW ? parseFloat(batchResizeCustomW.value) : NaN;
+            const hRaw = batchResizeCustomH ? parseFloat(batchResizeCustomH.value) : NaN;
+            const w = wRaw * k, h = hRaw * k;
+            if (!isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) return { error: 'Enter a valid custom width and height (greater than 0).' };
+            if (w < CUSTOM_PAGE_MIN_PT || h < CUSTOM_PAGE_MIN_PT) return { error: 'Custom page size is too small (minimum 5 mm per side).' };
+            if (w > CUSTOM_PAGE_MAX_PT || h > CUSTOM_PAGE_MAX_PT) return { error: 'Custom page size is too large (maximum 200 in / 5080 mm per side).' };
+            cfg.customW = w; cfg.customH = h;
+        } else if (preset === 'Custom') {
+            return { error: 'Custom size is not available here.' };
+        }
+
+        const dims = resolveTargetPageDims(cfg);
+        if (!dims) return { error: 'Unknown page size.' };
+
+        if (batchResizeMarginToggle && batchResizeMarginToggle.checked) {
+            const mm = batchResizeMarginInput ? parseFloat(batchResizeMarginInput.value) : NaN;
+            if (!isFinite(mm) || mm < 0) return { error: 'Enter a valid margin (0 or more, in mm).' };
+            const mPt = mm * PT_PER_MM;
+            if (mPt > Math.min(dims[0], dims[1]) * MAX_MARGIN_FRACTION) {
+                const maxMm = Math.floor((Math.min(dims[0], dims[1]) * MAX_MARGIN_FRACTION) / PT_PER_MM * 10) / 10;
+                return { error: `Margin is too large for this page size (maximum ${maxMm} mm).` };
+            }
+            cfg.marginEnabled = true;
+            cfg.marginPt = mPt;
+        }
+        return { cfg };
+    }
+
+    // Pages the Page Size operation may touch: the open page, or the explicitly selected pages. Never falls back to "all pages".
+    function getResizeTargetPages() {
+        if (isDetailViewOpen && selectedPageId) {
+            const p = pagesState.find(item => item.id === selectedPageId);
+            return p ? [p] : [];
+        }
+        if (selectedPageIds.length > 0) {
+            const selectedSet = new Set(selectedPageIds);
+            return pagesState.filter(p => selectedSet.has(p.id));
+        }
+        return [];
+    }
+
+    function applyResizePresetToSinglePage(p, preset, hasBg, bgColor, cfgOverride) {
+        if (!p) return false;
+        if (!preset || preset === 'original') {
+            p.margins = null;
+            p.resize = null;
+            return true;
+        }
+
         const isSideways = Math.abs((p.visualRotation || 0) % 180) === 90;
         const W = isSideways ? (p.pageHeight || 595.28) : (p.pageWidth || 595.28);
         const H = isSideways ? (p.pageWidth || 841.89) : (p.pageHeight || 841.89);
 
-        if (!preset || preset === 'original') {
-            p.margins = null;
-            p.resize = null;
-            return;
+        let cfg = cfgOverride;
+        if (!cfg) {
+            // Same preset as the Page Size popup (e.g. PDFs added while Page Size is ON, incl. Custom) -> use all popup settings
+            const sameAsPopup = Boolean(batchResizePresetSelect) && batchResizePresetSelect.value === preset;
+            const res = sameAsPopup ? readPageSizeConfigFromUI() : readPageSizeConfigFromUI(preset);
+            if (res.error) return false;
+            cfg = res.cfg;
         }
-
-        let targetW = W, targetH = H;
-        if (preset === 'Square') {
-            const maxSide = Math.max(W, H);
-            targetW = maxSide;
-            targetH = maxSide;
-        } else if (PAGE_SIZE_PRESETS[preset]) {
-            const [pW, pH] = PAGE_SIZE_PRESETS[preset];
-            const scale = Math.max(W / pW, H / pH);
-            targetW = pW * scale;
-            targetH = pH * scale;
-        }
-
-        const padX = Math.max(0, (targetW - W) / 2);
-        const padY = Math.max(0, (targetH - H) / 2);
+        const layout = computePageLayout(W, H, cfg);
+        if (!layout) return false;
+        const { padX, padY } = layoutToSourcePadding(layout, W, H);
 
         p.margins = {
             top: padY,
@@ -2388,32 +2784,54 @@ const initOrganisePdfTool = () => {
             right: padX,
             hasBg: hasBg,
             color: bgColor,
-            pageSize: preset
+            pageSize: preset === 'Custom' ? 'custom' : preset,
+            layout: makeLayoutRecord(layout)
         };
         p.resize = preset;
+        return true;
     }
 
-    function applyBatchResizeToTargetPages(saveUndo = true) {
-        if (pagesState.length === 0) return;
+    async function applyBatchResizeToTargetPages(saveUndo = true) {
+        if (pagesState.length === 0) return false;
         const preset = batchResizePresetSelect ? batchResizePresetSelect.value : 'A4';
         const hasBg = batchResizeBgToggle ? batchResizeBgToggle.checked : true;
         const bgColor = batchResizeColorInput ? batchResizeColorInput.value.toUpperCase() : '#FFFFFF';
 
+        const targets = getResizeTargetPages();
+        if (targets.length === 0) return false;
+
+        let cfg = null;
+        if (preset !== 'original') {
+            const res = readPageSizeConfigFromUI();
+            if (res.error) { showToast(res.error, 'error'); return false; }
+            cfg = res.cfg;
+        }
+
         if (saveUndo) saveState();
 
-        const targets = getTargetPagesForBatchAction();
+        await ensurePageDims(targets);
         targets.forEach(p => {
-            applyResizePresetToSinglePage(p, preset, hasBg, bgColor);
+            applyResizePresetToSinglePage(p, preset, hasBg, bgColor, cfg);
             updateSingleCardBadge(p.id);
         });
+        return true;
     }
 
     if (applyBatchResizeBtn) {
-        applyBatchResizeBtn.addEventListener('click', () => {
+        applyBatchResizeBtn.addEventListener('click', async () => {
             if (pagesState.length === 0) return;
+            if (getResizeTargetPages().length === 0) {
+                showToast('Select at least one page first. Page Size applies to selected pages only.', 'error');
+                return;
+            }
             const preset = batchResizePresetSelect ? batchResizePresetSelect.value : 'A4';
+            if (preset !== 'original') {
+                const res = readPageSizeConfigFromUI();
+                if (res.error) { showToast(res.error, 'error'); return; }
+            }
             if (batchResizeToggle) batchResizeToggle.checked = (preset !== 'original');
-            applyBatchResizeToTargetPages(true);
+            const ok = await applyBatchResizeToTargetPages(true);
+            if (!ok) return;
             closeBatchResizeModal();
             if (isDetailViewOpen && selectedPageId) renderBigCanvas(selectedPageId, true, false);
         });
@@ -2562,7 +2980,6 @@ const initOrganisePdfTool = () => {
             ctx.restore();
         }
     }
-
     // ==========================================
     // 8. PAGE INSERT, DUPLICATE, ROTATE, REMOVE & RESET
     // ==========================================
@@ -2738,6 +3155,12 @@ const initOrganisePdfTool = () => {
             if (steps === 1) { m.top = l; m.right = t; m.bottom = r; m.left = b; }
             else if (steps === 2) { m.top = b; m.right = l; m.bottom = t; m.left = r; }
             else if (steps === 3) { m.top = r; m.right = b; m.bottom = l; m.left = t; }
+            // A 90/270 degree turn swaps the visual target page too (new object: layout records are shared by shallow copies)
+            if (m.layout && (steps === 1 || steps === 3)) {
+                const L = m.layout;
+                m.layout = { ...L, targetW: L.targetH, targetH: L.targetW,
+                    orientation: L.orientation === 'landscape' ? 'portrait' : (L.orientation === 'portrait' ? 'landscape' : L.orientation) };
+            }
         }
     }
 
@@ -2793,6 +3216,23 @@ const initOrganisePdfTool = () => {
                 if (selectedPageIds.length === 0) return;
                 if (selectedPageIds.length >= pagesState.length) return alert("Cannot delete all pages. At least 1 page must remain.");
             }
+            const removeDesc = document.getElementById('page-remove-desc');
+            if (removeDesc) removeDesc.innerText = 'Are you sure you want to completely remove the selected page(s) from the PDF?';
+            if (pageRemovePopup) {
+                pageRemovePopup.style.zIndex = '100055';
+                pageRemovePopup.classList.remove('hidden');
+            }
+        });
+    }
+    const globalDeleteBtn = document.getElementById('global-delete-btn');
+    if (globalDeleteBtn) {
+        globalDeleteBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            if (isDetailViewOpen) return;
+            if (selectedPageIds.length === 0) return showToast('Select at least one page to delete.', 'error');
+            if (selectedPageIds.length >= pagesState.length) return showToast('Cannot delete all pages. At least 1 page must remain.', 'error');
+            const desc = document.getElementById('page-remove-desc');
+            if (desc) desc.innerText = `Delete ${selectedPageIds.length} selected page(s) from the PDF? You can Undo this afterwards.`;
             if (pageRemovePopup) {
                 pageRemovePopup.style.zIndex = '100055';
                 pageRemovePopup.classList.remove('hidden');
@@ -3344,9 +3784,8 @@ const initOrganisePdfTool = () => {
                 else if (targetType === 'bg') headerTitle.innerText = "Background Color";
                 else if (targetType === 'border') headerTitle.innerText = "Stroke Color";
                 else if (targetType === 'draw') headerTitle.innerText = "Draw Color";
-                else if (targetType === 'margin-bg') headerTitle.innerText = "Margin Color";
+                else if (targetType === 'page-size-bg') headerTitle.innerText = "Margin Fill Color";
             }
-
             const rect = triggerEl.getBoundingClientRect();
             let modalTop = rect.bottom + 8;
             let modalLeft = rect.left + (rect.width / 2) - 130;
@@ -3396,6 +3835,10 @@ const initOrganisePdfTool = () => {
             } else if (activeColorTarget === 'draw') {
                 if (drawColorTriggerBtn) drawColorTriggerBtn.style.backgroundColor = hex;
                 updateMainPointStyle();
+            } else if (activeColorTarget === 'page-size-bg') {
+                if (batchResizeColorInput) batchResizeColorInput.value = hex;
+                if (batchResizeColorTriggerBtn) batchResizeColorTriggerBtn.style.backgroundColor = hex;
+                updateBatchResizeBgUI();
             } else if (activeColorTarget === 'margin-bg') {
                 const mColorBtn = document.getElementById('margin-color-trigger-btn');
                 if (mColorBtn) mColorBtn.style.backgroundColor = hex;
@@ -3407,7 +3850,7 @@ const initOrganisePdfTool = () => {
         bgColorTriggerBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openColorModal(bgColorTriggerBtn, 'bg'); });
         if (borderColorTriggerBtn) borderColorTriggerBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openColorModal(borderColorTriggerBtn, 'border'); });
         if (drawColorTriggerBtn) drawColorTriggerBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openColorModal(drawColorTriggerBtn, 'draw'); });
-
+        if (batchResizeColorTriggerBtn) batchResizeColorTriggerBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openColorModal(batchResizeColorTriggerBtn, 'page-size-bg'); });
         function closeColorPopup(e) {
             if (e) e.stopPropagation();
             customColorModal.style.display = "none";
@@ -3697,7 +4140,6 @@ const initOrganisePdfTool = () => {
             if (selectedPageIds.length > 0) floatingToolbar.classList.remove('hidden');
         }
     }
-
     // ==========================================
     // 12. MARGINS & PAGE RESIZE TOOL
     // ==========================================
@@ -3707,7 +4149,7 @@ const initOrganisePdfTool = () => {
 
     function hasActiveMargins(m) {
         if (!m) return false;
-        return (m.top > 0 || m.bottom > 0 || m.left > 0 || m.right > 0 || (m.pageSize && m.pageSize !== 'original' && m.pageSize !== 'custom'));
+        return (m.top > 0 || m.bottom > 0 || m.left > 0 || m.right > 0 || Boolean(m.layout) || (m.pageSize && m.pageSize !== 'original' && m.pageSize !== 'custom'));
     }
 
     function detectInitialMarginMode(m) {
@@ -3738,6 +4180,7 @@ const initOrganisePdfTool = () => {
         if (preset === 'original') {
             workingMargins.top = 0; workingMargins.bottom = 0; workingMargins.left = 0; workingMargins.right = 0;
             workingMargins.pageSize = 'original';
+            delete workingMargins.layout;
             if (sideSelect) sideSelect.value = 'all';
             syncMarginInputsWithState();
             renderMarginPreviewSync();
@@ -3746,30 +4189,30 @@ const initOrganisePdfTool = () => {
 
         if (preset === 'custom') {
             workingMargins.pageSize = 'custom';
+            delete workingMargins.layout;
             if (sideSelect) sideSelect.value = 'custom';
             syncMarginInputsWithState();
             renderMarginPreviewSync();
             return;
         }
 
-        let targetW = W, targetH = H;
-        if (preset === 'Square') {
-            const maxSide = Math.max(W, H);
-            targetW = maxSide; targetH = maxSide;
-        } else if (PAGE_SIZE_PRESETS[preset]) {
-            const [pW, pH] = PAGE_SIZE_PRESETS[preset];
-            const scale = Math.max(W / pW, H / pH);
-            targetW = pW * scale; targetH = pH * scale;
+        const editorOrientationEl = document.getElementById('margin-orientation-select');
+        const res = readPageSizeConfigFromUI(preset, editorOrientationEl ? editorOrientationEl.value : undefined);
+        if (res.error) {
+            showToast(res.error, 'error');
+            syncMarginInputsWithState();
+            return;
         }
-
-        const padX = Math.max(0, Math.round((targetW - W) / 2));
-        const padY = Math.max(0, Math.round((targetH - H) / 2));
+        const layout = computePageLayout(W, H, res.cfg);
+        if (!layout) { syncMarginInputsWithState(); return; }
+        const { padX, padY } = layoutToSourcePadding(layout, W, H);
 
         workingMargins.left = padX; workingMargins.right = padX;
         workingMargins.top = padY; workingMargins.bottom = padY;
         workingMargins.pageSize = preset;
+        workingMargins.layout = makeLayoutRecord(layout);
 
-        if (sideSelect) sideSelect.value = (padX === padY) ? 'all' : 'custom';
+        if (sideSelect) sideSelect.value = (Math.abs(padX - padY) < 0.5) ? 'all' : 'custom';
         syncMarginInputsWithState();
         renderMarginPreviewSync();
     }
@@ -3810,14 +4253,22 @@ const initOrganisePdfTool = () => {
             <div class="format-tools-center">
                 <div class="toolbar-control-wrapper">
                     <span class="control-label">Page Size</span>
-                    <select id="margin-resize-select" class="toolbar-select" style="width: 150px;">
+                    <select id="margin-resize-select" class="toolbar-select" style="width: 215px;">
                         <option value="original">Original Size</option>
                         <option value="A4">A4 (210 × 297 mm)</option>
                         <option value="A3">A3 (297 × 420 mm)</option>
-                        <option value="Letter">Letter (8.5 × 11 in)</option>
-                        <option value="Legal">Legal (8.5 × 14 in)</option>
-                        <option value="Square">Square (1 : 1)</option>
-                        <option value="custom">Custom Size</option>
+                        <option value="Letter">Letter (215.9 × 279.4 mm)</option>
+                        <option value="Square">Square (210 × 210 mm)</option>
+                        <option value="Legal">Legal (215.9 × 355.6 mm)</option>
+                        <option value="custom">Custom Margins</option>
+                    </select>
+                </div>
+
+                <div class="toolbar-control-wrapper">
+                    <span class="control-label">Orientation</span>
+                    <select id="margin-orientation-select" class="toolbar-select" style="width: 120px;">
+                        <option value="portrait">Portrait</option>
+                        <option value="landscape">Landscape</option>
                     </select>
                 </div>
 
@@ -3920,6 +4371,15 @@ const initOrganisePdfTool = () => {
         const saveBtn = document.getElementById('margins-save');
 
         if (resizeSelect) resizeSelect.addEventListener('change', (e) => applyPageSizePresetToMargins(e.target.value));
+        const orientationSelect = document.getElementById('margin-orientation-select');
+        if (orientationSelect) {
+            orientationSelect.addEventListener('change', () => {
+                if (!workingMargins) return;
+                refreshPageSizeOptionLabels(resizeSelect, orientationSelect.value);
+                const cur = resizeSelect ? resizeSelect.value : 'original';
+                if (cur && cur !== 'original' && cur !== 'custom') applyPageSizePresetToMargins(cur);
+            });
+        }
         sideSelect.addEventListener('change', () => { if (workingMargins) syncMarginInputsWithState(); });
 
         linkInputAndSlider('margin-single-input', 'margin-single-slider', null);
@@ -3932,7 +4392,7 @@ const initOrganisePdfTool = () => {
             } else if (['top', 'bottom', 'left', 'right'].includes(mode)) {
                 workingMargins[mode] = v;
             }
-            workingMargins.pageSize = (workingMargins.top === 0 && workingMargins.bottom === 0 && workingMargins.left === 0 && workingMargins.right === 0) ? 'original' : 'custom';
+            workingMargins.pageSize = (workingMargins.top === 0 && workingMargins.bottom === 0 && workingMargins.left === 0 && workingMargins.right === 0) ? 'original' : 'custom'; delete workingMargins.layout;
             syncMarginInputsWithState();
             scheduleMarginPreviewRender();
         };
@@ -3947,7 +4407,7 @@ const initOrganisePdfTool = () => {
                 if (!workingMargins) return;
                 const v = Math.max(0, Math.min(2000, parseInt(rawVal, 10) || 0));
                 workingMargins[side] = v;
-                workingMargins.pageSize = (workingMargins.top === 0 && workingMargins.bottom === 0 && workingMargins.left === 0 && workingMargins.right === 0) ? 'original' : 'custom';
+                workingMargins.pageSize = (workingMargins.top === 0 && workingMargins.bottom === 0 && workingMargins.left === 0 && workingMargins.right === 0) ? 'original' : 'custom'; delete workingMargins.layout;
                 syncMarginInputsWithState();
                 scheduleMarginPreviewRender();
             };
@@ -3980,9 +4440,7 @@ const initOrganisePdfTool = () => {
             if (stateObj) {
                 const active = hasActiveMargins(workingMargins);
                 stateObj.margins = active ? { ...workingMargins } : null;
-                stateObj.resize = (workingMargins.pageSize && workingMargins.pageSize !== 'original' && workingMargins.pageSize !== 'custom')
-                    ? workingMargins.pageSize
-                    : null;
+                stateObj.resize = (active && workingMargins.layout) ? workingMargins.layout.preset : null;
             }
             workingMargins = null;
             if (marginRawBaseCanvas) { releaseCanvasMemory(marginRawBaseCanvas); marginRawBaseCanvas = null; }
@@ -4003,6 +4461,7 @@ const initOrganisePdfTool = () => {
             marginDragInitialSign = 0;
 
             workingMargins.pageSize = 'custom';
+            delete workingMargins.layout;
             if (sideSelect.value !== 'custom') sideSelect.value = 'custom';
             syncMarginInputsWithState();
 
@@ -4040,7 +4499,7 @@ const initOrganisePdfTool = () => {
         }
 
         workingMargins[activeMarginGuideSide] = Math.max(0, Math.min(2000, Math.round(marginDragStartVal + delta)));
-        workingMargins.pageSize = (workingMargins.top === 0 && workingMargins.bottom === 0 && workingMargins.left === 0 && workingMargins.right === 0) ? 'original' : 'custom';
+        workingMargins.pageSize = (workingMargins.top === 0 && workingMargins.bottom === 0 && workingMargins.left === 0 && workingMargins.right === 0) ? 'original' : 'custom'; delete workingMargins.layout;
         syncMarginInputsWithState();
         scheduleMarginPreviewRender();
         e.preventDefault();
@@ -4085,6 +4544,17 @@ const initOrganisePdfTool = () => {
         const colorBtn = document.getElementById('margin-color-trigger-btn');
 
         if (resizeSelect) resizeSelect.value = workingMargins.pageSize || 'original';
+        const orientationSelectSync = document.getElementById('margin-orientation-select');
+        if (orientationSelectSync) {
+            if (workingMargins.layout && (workingMargins.layout.orientation === 'landscape' || workingMargins.layout.orientation === 'portrait')) {
+                orientationSelectSync.value = workingMargins.layout.orientation;
+            }
+            const sizeKey = resizeSelect ? resizeSelect.value : 'original';
+            const orientLocked = (sizeKey === 'original' || sizeKey === 'custom' || sizeKey === 'Square');
+            orientationSelectSync.disabled = orientLocked;
+            orientationSelectSync.style.opacity = orientLocked ? '0.5' : '1';
+            refreshPageSizeOptionLabels(resizeSelect, orientationSelectSync.value);
+        }
         if (bgToggle) bgToggle.checked = Boolean(workingMargins.hasBg);
         if (colorBtn) {
             colorBtn.classList.toggle('hidden', !workingMargins.hasBg);
@@ -4204,11 +4674,17 @@ const initOrganisePdfTool = () => {
             : getDefaultMargins();
 
         if (!workingMargins.pageSize) {
-            workingMargins.pageSize = (stateObj && stateObj.resize) ? stateObj.resize : (hasActiveMargins(workingMargins) ? 'custom' : 'original');
+            workingMargins.pageSize = (stateObj && stateObj.resize && stateObj.resize !== 'Custom') ? stateObj.resize : (hasActiveMargins(workingMargins) ? 'custom' : 'original');
         }
 
         const sideSelect = document.getElementById('margin-side-select');
         if (sideSelect) sideSelect.value = detectInitialMarginMode(workingMargins);
+
+        // Start the editor's orientation from the Page Size popup unless this page already carries a saved layout
+        const editorOrientation = document.getElementById('margin-orientation-select');
+        if (editorOrientation && !workingMargins.layout) {
+            editorOrientation.value = (batchResizeOrientationSelect && batchResizeOrientationSelect.value === 'landscape') ? 'landscape' : 'portrait';
+        }
 
         editorModal.classList.remove('hidden');
         hideAllEditorHeadersAndToolbars();
@@ -4899,8 +5375,7 @@ const initOrganisePdfTool = () => {
         const el = document.getElementById(id);
         if (el) el.addEventListener('input', () => updateMainPointStyle());
     });
-
-// ==========================================
+    // ==========================================
     // 14. ZERO-COPY IN-PLACE PDF OVERLAY & EXTRACTION ENGINE
     // ==========================================
     function drawNativePageNumberOnPdfPage(finalPage, stateObj, helveticaFont) {
@@ -5119,24 +5594,16 @@ const initOrganisePdfTool = () => {
         let mLeft = m.left || 0;
         let mRight = m.right || 0;
 
-        // Recalculate exact preset padding from the page's actual raw dimensions so every page is centered accurately
-        const preset = m.pageSize || stateObj.resize;
-        if (preset && preset !== 'original' && preset !== 'custom') {
-            let targetW = visBaseW, targetH = visBaseH;
-            if (preset === 'Square') {
-                const maxSide = Math.max(visBaseW, visBaseH);
-                targetW = maxSide;
-                targetH = maxSide;
-            } else if (PAGE_SIZE_PRESETS[preset]) {
-                const [pW, pH] = PAGE_SIZE_PRESETS[preset];
-                const scale = Math.max(visBaseW / pW, visBaseH / pH);
-                targetW = pW * scale;
-                targetH = pH * scale;
-            }
-            const padX = Math.max(0, (targetW - visBaseW) / 2);
-            const padY = Math.max(0, (targetH - visBaseH) / 2);
-            mLeft = padX; mRight = padX;
-            mTop = padY; mBottom = padY;
+        // Page Size layout: recompute the uniform fit from this page's ACTUAL visual dimensions and the stored target page,
+        // so every selected page ends up with exactly the requested physical size and an undistorted, centred, scaled-to-fit body.
+        const layoutRec = m.layout || null;
+        let fitScale = 1;
+        if (layoutRec) {
+            const fit = fitContentToTarget(visBaseW, visBaseH, layoutRec.targetW, layoutRec.targetH, layoutRec.marginPt);
+            const pads = layoutToSourcePadding(fit, visBaseW, visBaseH);
+            fitScale = fit.scale;
+            mLeft = pads.padX; mRight = pads.padX;
+            mTop = pads.padY; mBottom = pads.padY;
         } else {
             // Scale custom margin values if actual page dimensions differ from stateObj.pageWidth
             const stateVisW = isTotalSideways ? (stateObj.pageHeight || visBaseW) : (stateObj.pageWidth || visBaseW);
@@ -5183,6 +5650,21 @@ const initOrganisePdfTool = () => {
                 finalPage.drawRectangle({ x: boxX + rawW, y: boxY, width: uRight, height: rawH, color: fillCol });
             }
         }
+
+        // Uniformly scale the padded page down/up to the exact target size (same factor on X and Y: no distortion)
+        if (layoutRec) {
+            const s = fitScale;
+            if (Math.abs(s - 1) > 1e-9) {
+                finalPage.translateContent(-newBoxX, -newBoxY);
+                finalPage.setMediaBox(0, 0, newBoxW, newBoxH);
+                finalPage.setCropBox(0, 0, newBoxW, newBoxH);
+                finalPage.scale(s, s);
+                const fw = newBoxW * s, fh = newBoxH * s;
+                if (finalPage.node.get(PDFName.of('BleedBox'))) finalPage.setBleedBox(0, 0, fw, fh);
+                if (finalPage.node.get(PDFName.of('TrimBox')))  finalPage.setTrimBox(0, 0, fw, fh);
+                if (finalPage.node.get(PDFName.of('ArtBox')))   finalPage.setArtBox(0, 0, fw, fh);
+            }
+        }
     }
 
     // Allows in-place export even when Page Size or Margins are enabled!
@@ -5214,7 +5696,11 @@ const initOrganisePdfTool = () => {
             targetStates.filter(st => st && st.type === 'original').map(st => st.originalIndex)
         );
 
-        for (let pIdx = mainPdf.getPageCount() - 1; pIdx >= 0; pIdx--) {
+        // pdf-lib caches its page list and removePage()/insertPage() do NOT refresh that cache, so getPage(i) would return
+        // stale (already removed / shifted) pages once pages were deleted. Grab the page objects before touching the tree.
+        const sourcePagesByOrigNumber = mainPdf.getPages();
+
+        for (let pIdx = sourcePagesByOrigNumber.length - 1; pIdx >= 0; pIdx--) {
             if (!keptOrigNumbers.has(pIdx + 1)) {
                 mainPdf.removePage(pIdx);
             }
@@ -5232,7 +5718,7 @@ const initOrganisePdfTool = () => {
 
             let finalPage;
             if (stateObj.type === 'original') {
-                finalPage = mainPdf.getPage(i);
+                finalPage = sourcePagesByOrigNumber[stateObj.originalIndex - 1];
                 if (applyChanges && hasActiveMargins(stateObj.margins)) {
                     applyMarginsToPdfPageInPlace(finalPage, stateObj, true);
                 }
@@ -5305,23 +5791,26 @@ const initOrganisePdfTool = () => {
 
         let finalPageW = rawExpandedW;
         let finalPageH = rawExpandedH;
-        const preset = m.pageSize || stateObj.resize;
+        let scaleX = 1, scaleY = 1;
+        let padL = mLeft, padB = mBottom;
+        const layoutRec = m.layout || null;
 
-        if (preset && preset !== 'original' && preset !== 'custom') {
-            let stdW = 595.28, stdH = 841.89;
-            if (preset === 'Square') {
-                stdW = 595.28; stdH = 595.28;
-            } else if (PAGE_SIZE_PRESETS[preset]) {
-                [stdW, stdH] = PAGE_SIZE_PRESETS[preset];
-            }
-            finalPageW = isSideways ? stdH : stdW;
-            finalPageH = isSideways ? stdW : stdH;
+        if (layoutRec) {
+            // Uniform fit into the stored target page (visual orientation); the page is rotated afterwards by visualRotation
+            const visW = isSideways ? baseH : baseW;
+            const visH = isSideways ? baseW : baseH;
+            const fit = fitContentToTarget(visW, visH, layoutRec.targetW, layoutRec.targetH, layoutRec.marginPt);
+            const pads = layoutToSourcePadding(fit, visW, visH);
+            const padH = isSideways ? pads.padY : pads.padX;   // padding along the UNROTATED page's width
+            const padV = isSideways ? pads.padX : pads.padY;   // padding along the UNROTATED page's height
+            finalPageW = isSideways ? layoutRec.targetH : layoutRec.targetW;
+            finalPageH = isSideways ? layoutRec.targetW : layoutRec.targetH;
+            scaleX = fit.scale; scaleY = fit.scale;
+            padL = padH; padB = padV;
         }
 
-        const scaleX = finalPageW / (rawExpandedW || 1);
-        const scaleY = finalPageH / (rawExpandedH || 1);
-        const drawX = mLeft * scaleX;
-        const drawY = mBottom * scaleY;
+        const drawX = padL * scaleX;
+        const drawY = padB * scaleY;
         const drawW = baseW * scaleX;
         const drawH = baseH * scaleY;
 
@@ -5657,7 +6146,7 @@ const initOrganisePdfTool = () => {
                 a.href = url;
                 a.download = `extracted_page_${withChanges ? 'modified' : 'original'}_${Date.now()}.${format}`;
                 document.body.appendChild(a); a.click(); document.body.removeChild(a);
-                setTimeout(() => URL.revokeObjectURL(url), 1500);
+                setTimeout(() => URL.revokeObjectURL(url), 30000);
                 updateProgress(100, "Done!");
                 return;
             }
@@ -5681,7 +6170,7 @@ const initOrganisePdfTool = () => {
             a.href = url;
             a.download = `extracted_pages_${format.toUpperCase()}_${Date.now()}.zip`;
             document.body.appendChild(a); a.click(); document.body.removeChild(a);
-            setTimeout(() => URL.revokeObjectURL(url), 1500);
+            setTimeout(() => URL.revokeObjectURL(url), 30000);
             updateProgress(100, "Done!");
         } catch (err) {
             console.error("Image Extract Error:", err);
@@ -5699,6 +6188,7 @@ const initOrganisePdfTool = () => {
             progressContainer.style.display = "block";
             updateProgress(12, "Freeing memory & preparing PDF...");
             await ResourceManager.suspendPdfJsDocsForExport();
+            await ensureFontsForTexts(pagesState.reduce((acc, p) => acc.concat(p.texts || []), []));
             await yieldToMain();
 
             let pdfBytes;
@@ -5767,7 +6257,7 @@ const initOrganisePdfTool = () => {
                 : `SArixa-PDF-${targetStates.length}-pages.pdf`;
 
             document.body.appendChild(a); a.click(); document.body.removeChild(a);
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            setTimeout(() => URL.revokeObjectURL(url), 30000);
             updateProgress(100, "Done!");
         } catch (err) {
             console.error("Extract Download Error:", err);
@@ -5842,6 +6332,26 @@ const initOrganisePdfTool = () => {
     function drawSavedTextsOnContext(ctx, textsArray, imgOffX, imgOffY, imgW, imgH, scaleFactor = editorScale) {
         if (!textsArray || textsArray.length === 0) return;
         textsArray.forEach(txt => {
+            const op = (txt.opacity === undefined || txt.opacity === null || isNaN(parseFloat(txt.opacity))) ? 100 : parseFloat(txt.opacity);
+            if (op >= 99.5) { drawOneSavedText(ctx, txt, imgOffX, imgOffY, imgW, imgH, scaleFactor); return; }
+            if (op <= 0) return;
+            // Opacity applies to the whole text box as ONE layer (fill + outline + box), exactly like the on-screen editor
+            const layer = document.createElement('canvas');
+            layer.width = ctx.canvas.width; layer.height = ctx.canvas.height;
+            const lctx = layer.getContext('2d');
+            try { lctx.setTransform(ctx.getTransform()); } catch (e) {}
+            drawOneSavedText(lctx, txt, imgOffX, imgOffY, imgW, imgH, scaleFactor);
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.globalAlpha = (ctx.globalAlpha || 1) * (op / 100);
+            ctx.drawImage(layer, 0, 0);
+            ctx.restore();
+            layer.width = 1; layer.height = 1;
+        });
+    }
+
+    function drawOneSavedText(ctx, txt, imgOffX, imgOffY, imgW, imgH, scaleFactor) {
+        {
             const refW = txt.relToImg ? (imgW || ctx.canvas.width) : ctx.canvas.width;
             const refH = txt.relToImg ? (imgH || ctx.canvas.height) : ctx.canvas.height;
             const offX = txt.relToImg ? imgOffX : 0;
@@ -5952,7 +6462,7 @@ const initOrganisePdfTool = () => {
                 }
             });
             ctx.restore();
-        });
+        }
     }
 
     let bigCanvasRenderToken = 0;
@@ -6118,6 +6628,7 @@ const initOrganisePdfTool = () => {
         }
 
         if (drawTexts && !isTextEditingOpen && stateObj.texts && stateObj.texts.length > 0) {
+            await ensureFontsForTexts(stateObj.texts);
             drawSavedTextsOnContext(ctx, stateObj.texts, mLeftPx, mTopPx, imgW, imgH, editorScale);
         }
 
@@ -6125,7 +6636,6 @@ const initOrganisePdfTool = () => {
             await drawWatermarkAndPageNumOnContext(ctx, stateObj, cssW, cssH, editorScale);
         }
     }
-
     // ==========================================
     // 16. ADD TEXT TOOL & FORMAT TOOLBAR (120Hz TOUCH OPTIMIZED)
     // ==========================================
@@ -6136,6 +6646,7 @@ const initOrganisePdfTool = () => {
             openedSubToolFromExpand = isDetailViewOpen && !isTextEditingOpen && !isDrawMode && !isMarginsMode;
             editorModal.classList.add('subtool-open');
             isDetailViewOpen = true; isTextEditingOpen = true; isDrawMode = false; isMarginsMode = false;
+            ensureWebFontStyles();
 
             editorModal.classList.remove('hidden');
             hideAllEditorHeadersAndToolbars();
@@ -6185,6 +6696,7 @@ const initOrganisePdfTool = () => {
     linkInputAndSlider('format-letter-spacing', 'slider-letter-spacing', 'letterSpacing');
     linkInputAndSlider('format-word-spacing', 'slider-word-spacing', 'wordSpacing');
     linkInputAndSlider('format-line-gap', 'slider-line-gap', 'lineHeight', 1, '');
+    linkInputAndSlider('format-text-opacity', 'slider-text-opacity', 'textOpacity');
     linkInputAndSlider('format-bg-radius', 'slider-bg-radius', 'bgRadius');
     linkInputAndSlider('format-bg-opacity', 'slider-bg-opacity', 'bgOpacity');
     linkInputAndSlider('format-border-weight', 'slider-border-weight', 'borderWeight');
@@ -6341,6 +6853,7 @@ const initOrganisePdfTool = () => {
                 hasBorder: wrapper.dataset.hasBorder === 'true',
                 borderColor: wrapper.dataset.borderColor || '#00e676',
                 borderWeight: parseFloat(wrapper.dataset.borderWeight) || 10,
+                opacity: getWrapperTextOpacity(wrapper),
                 boxWidth: content.offsetWidth / editorScale,
                 boxHeight: content.offsetHeight / editorScale,
                 boxWidthRatio: content.offsetWidth / refW,
@@ -6421,6 +6934,11 @@ const initOrganisePdfTool = () => {
     window.addEventListener('pointerup', endTextPointerInteraction);
     window.addEventListener('pointercancel', endTextPointerInteraction);
 
+    function getWrapperTextOpacity(wrapper) {
+        const v = parseFloat(wrapper && wrapper.dataset ? wrapper.dataset.textOpacity : NaN);
+        return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 100;
+    }
+
     function createTextBox(x, y, txtObj = null, isNew = false) {
         const wrapper = document.createElement('div');
         wrapper.className = 'text-wrapper';
@@ -6492,6 +7010,10 @@ const initOrganisePdfTool = () => {
                 content.style.color = '#000000';
             }
         }
+
+        const initialTextOpacity = (txtObj && Number.isFinite(parseFloat(txtObj.opacity))) ? Math.max(0, Math.min(100, parseFloat(txtObj.opacity))) : 100;
+        wrapper.dataset.textOpacity = String(initialTextOpacity);
+        content.style.opacity = String(initialTextOpacity / 100);
 
         if (txtObj && txtObj.hasBorder) {
             wrapper.dataset.hasBorder = 'true';
@@ -6585,7 +7107,8 @@ const initOrganisePdfTool = () => {
                 bgRadius: parseFloat(wrapper.dataset.bgRadius) || 0,
                 hasBorder: wrapper.dataset.hasBorder === 'true',
                 borderColor: wrapper.dataset.borderColor || '#00e676',
-                borderWeight: parseFloat(wrapper.dataset.borderWeight) || 10
+                borderWeight: parseFloat(wrapper.dataset.borderWeight) || 10,
+                opacity: getWrapperTextOpacity(wrapper)
             };
             createTextBox((parseFloat(wrapper.style.left) || x) + 20, (parseFloat(wrapper.style.top) || y) + 40, newObj, false);
         });
@@ -6599,12 +7122,9 @@ const initOrganisePdfTool = () => {
     }
 
     function updateFormatToolbarUI(content, wrapper) {
-        let currentFont = (content.style.fontFamily || 'Arial').replace(/['"]/g, '');
-        let matched = false;
-        Array.from(formatFont.options).forEach(opt => {
-            if (opt.value.replace(/['"]/g, '') === currentFont) { formatFont.value = opt.value; matched = true; }
-        });
-        if (!matched) formatFont.value = 'Arial';
+        const currentFontName = (content.style.fontFamily || 'Arial').split(',')[0].trim().replace(/['"]/g, '');
+        formatFont.value = getTextFontEntry(currentFontName).name;
+        syncFontPickerLabel();
 
         formatBold.classList.toggle('active', content.style.fontWeight === 'bold');
         formatItalic.classList.toggle('active', content.style.fontStyle === 'italic');
@@ -6623,6 +7143,7 @@ const initOrganisePdfTool = () => {
         setSync('format-letter-spacing', 'slider-letter-spacing', parseFloat(content.style.letterSpacing) || 0);
         setSync('format-word-spacing', 'slider-word-spacing', parseFloat(content.style.wordSpacing) || 0);
         setSync('format-line-gap', 'slider-line-gap', Math.round((parseFloat(content.style.lineHeight) || 1.2) * 10) / 10);
+        setSync('format-text-opacity', 'slider-text-opacity', getWrapperTextOpacity(content.parentElement));
 
         alignBtns.forEach(btn => btn.classList.toggle('active', btn.dataset.align === (content.style.textAlign || 'left')));
 
@@ -6645,10 +7166,181 @@ const initOrganisePdfTool = () => {
         }
     }
 
-    formatFont.addEventListener('change', () => {
+    // ==========================================
+    // TEXT FONT CATALOGUE: real web fonts so every font looks identical on every device
+    // ==========================================
+    const TEXT_FONT_CATALOG = [
+        { name: "Arial", css: "Arial, Helvetica, 'Liberation Sans', sans-serif" },
+        { name: "Times New Roman", css: "'Times New Roman', Times, 'Liberation Serif', serif" },
+        { name: "Courier New", css: "'Courier New', Courier, 'Liberation Mono', monospace" },
+        { name: "Montserrat", css: "'Montserrat', Arial, sans-serif", gf: "Montserrat:ital,wght@0,400;0,700;1,400;1,700" },
+        { name: "Playfair Display", css: "'Playfair Display', Georgia, serif", gf: "Playfair+Display:ital,wght@0,400;0,700;1,400;1,700" },
+        { name: "Roboto Mono", css: "'Roboto Mono', 'Courier New', monospace", gf: "Roboto+Mono:ital,wght@0,400;0,700;1,400;1,700" },
+        { name: "Oswald", css: "'Oswald', Impact, sans-serif", gf: "Oswald:wght@400;700" },
+        { name: "Bebas Neue", css: "'Bebas Neue', Impact, sans-serif", gf: "Bebas+Neue" },
+        { name: "Pacifico", css: "'Pacifico', cursive", gf: "Pacifico" },
+        { name: "Dancing Script", css: "'Dancing Script', cursive", gf: "Dancing+Script:wght@400;700" },
+        { name: "Caveat", css: "'Caveat', cursive", gf: "Caveat:wght@400;700" },
+        { name: "Comic Neue", css: "'Comic Neue', 'Comic Sans MS', cursive", gf: "Comic+Neue:ital,wght@0,400;0,700;1,400;1,700" }
+    ];
+
+    function getTextFontEntry(name) {
+        const key = String(name || '').trim().toLowerCase();
+        return TEXT_FONT_CATALOG.find(f => f.name.toLowerCase() === key) || TEXT_FONT_CATALOG[0];
+    }
+
+    const requestedWebFonts = new Map();
+    // Adds the Google Fonts stylesheet(s) once and returns a promise that settles when they have loaded (or failed / timed out)
+    function ensureWebFontStyles(onlyNames) {
+        const jobs = [];
+        TEXT_FONT_CATALOG.forEach(f => {
+            if (!f.gf) return;
+            if (onlyNames && !onlyNames.has(f.name.toLowerCase())) return;
+            if (!requestedWebFonts.has(f.gf)) {
+                requestedWebFonts.set(f.gf, new Promise(resolve => {
+                    const link = document.createElement('link');
+                    link.rel = 'stylesheet';
+                    link.href = 'https://fonts.googleapis.com/css2?family=' + f.gf + '&display=swap';
+                    link.onload = () => resolve(true);
+                    link.onerror = () => resolve(false);
+                    document.head.appendChild(link);
+                    setTimeout(() => resolve(false), 5000);
+                }));
+            }
+            jobs.push(requestedWebFonts.get(f.gf));
+        });
+        return Promise.all(jobs);
+    }
+
+    // Makes sure the (lazy) web fonts used by these texts are really loaded before anything is drawn on a canvas
+    async function ensureFontsForTexts(texts) {
+        if (!texts || texts.length === 0 || !document.fonts || !document.fonts.load) return;
+        const usedNames = new Set(texts.map(t => String((t && t.fontFamily) || 'Arial').split(',')[0].replace(/['"]/g, '').trim().toLowerCase()));
+        await Promise.race([ensureWebFontStyles(usedNames), new Promise(resolve => setTimeout(resolve, 5000))]);
+        const jobs = new Map();
+        texts.forEach(t => {
+            const fam = (t && t.fontFamily) ? t.fontFamily : 'Arial';
+            const key = (t.isItalic ? 'i' : 'n') + (t.isBold ? 'b' : 'n') + '|' + fam;
+            if (!jobs.has(key)) jobs.set(key, { spec: `${t.isItalic ? 'italic ' : ''}${t.isBold ? 'bold ' : ''}24px ${fam}`, sample: '' });
+            const j = jobs.get(key);
+            if (j.sample.length < 400) j.sample += (t.text || '');
+        });
+        const loads = Array.from(jobs.values()).map(j => document.fonts.load(j.spec, j.sample || 'Aa').catch(() => []));
+        await Promise.race([Promise.all(loads), new Promise(resolve => setTimeout(resolve, 4000))]);
+    }
+
+    let fontPickerBtn = null;
+    let fontPickerList = null;
+
+    function syncFontPickerLabel() {
+        if (!fontPickerBtn) return;
+        const entry = getTextFontEntry(formatFont.value);
+        const label = fontPickerBtn.querySelector('.font-picker-label');
+        if (label) { label.textContent = entry.name; label.style.fontFamily = entry.css; }
+        if (fontPickerList) {
+            fontPickerList.querySelectorAll('.font-picker-item').forEach(it => {
+                const active = it.dataset.font === entry.name;
+                it.style.background = active ? 'rgba(0, 230, 118, 0.2)' : 'transparent';
+                it.style.color = active ? '#00e676' : '#e8fff5';
+            });
+        }
+    }
+
+    function closeFontPicker() {
+        if (fontPickerList) fontPickerList.style.display = 'none';
+        if (fontPickerBtn) fontPickerBtn.setAttribute('aria-expanded', 'false');
+    }
+
+    function openFontPicker() {
+        if (!fontPickerBtn || !fontPickerList) return;
+        ensureWebFontStyles();
+        syncFontPickerLabel();
+        const r = fontPickerBtn.getBoundingClientRect();
+        fontPickerList.style.display = 'block';
+        const listH = Math.min(fontPickerList.scrollHeight, window.innerHeight * 0.55);
+        let top = r.bottom + 6;
+        if (top + listH > window.innerHeight - 8) top = Math.max(8, r.top - listH - 6);
+        let left = Math.min(r.left, window.innerWidth - fontPickerList.offsetWidth - 8);
+        left = Math.max(8, left);
+        fontPickerList.style.top = top + 'px';
+        fontPickerList.style.left = left + 'px';
+        fontPickerBtn.setAttribute('aria-expanded', 'true');
+        const act = Array.from(fontPickerList.querySelectorAll('.font-picker-item')).find(it => it.dataset.font === getTextFontEntry(formatFont.value).name);
+        if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest' });
+    }
+
+    // Replaces the native <select> (phones ignore per-option fonts) with a list where every name is written in its own font
+    function initTextFontPicker() {
+        if (!formatFont || fontPickerBtn) return;
+        formatFont.innerHTML = TEXT_FONT_CATALOG.map(f => `<option value="${f.name}">${f.name}</option>`).join('');
+        formatFont.value = 'Arial';
+        formatFont.style.display = 'none';
+
+        fontPickerBtn = document.createElement('button');
+        fontPickerBtn.type = 'button';
+        fontPickerBtn.id = 'format-font-btn';
+        fontPickerBtn.className = 'toolbar-select font-select';
+        fontPickerBtn.setAttribute('aria-haspopup', 'listbox');
+        fontPickerBtn.setAttribute('aria-expanded', 'false');
+        fontPickerBtn.setAttribute('aria-label', 'Text Font Family');
+        fontPickerBtn.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;text-align:left;cursor:pointer;min-width:130px;max-width:170px;';
+        fontPickerBtn.innerHTML = '<span class="font-picker-label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Arial</span><span aria-hidden="true" style="font-size:0.7em;opacity:0.8;">&#9662;</span>';
+        formatFont.parentElement.appendChild(fontPickerBtn);
+
+        fontPickerList = document.createElement('div');
+        fontPickerList.id = 'format-font-list';
+        fontPickerList.setAttribute('role', 'listbox');
+        fontPickerList.style.cssText = 'display:none;position:fixed;z-index:100060;max-height:55vh;overflow-y:auto;min-width:230px;background:#04211c;border:1px solid #00e676;border-radius:12px;padding:6px;box-shadow:0 12px 32px rgba(0,0,0,0.55);-webkit-overflow-scrolling:touch;';
+        TEXT_FONT_CATALOG.forEach(f => {
+            const item = document.createElement('div');
+            item.className = 'font-picker-item';
+            item.dataset.font = f.name;
+            item.setAttribute('role', 'option');
+            item.textContent = f.name;
+            item.style.cssText = 'padding:10px 14px;font-size:19px;line-height:1.3;border-radius:8px;cursor:pointer;white-space:nowrap;color:#e8fff5;font-family:' + f.css + ';';
+            fontPickerList.appendChild(item);
+        });
+        document.body.appendChild(fontPickerList);
+
+        fontPickerList.addEventListener('pointerdown', (e) => e.stopPropagation());
+        fontPickerList.addEventListener('click', (e) => {
+            const item = e.target.closest('.font-picker-item');
+            if (!item) return;
+            e.stopPropagation();
+            formatFont.value = item.dataset.font;
+            formatFont.dispatchEvent(new Event('change'));
+            closeFontPicker();
+        });
+        fontPickerBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (fontPickerList.style.display === 'block') closeFontPicker(); else openFontPicker();
+        });
+        document.addEventListener('click', (e) => {
+            if (fontPickerList.style.display === 'block' && !fontPickerList.contains(e.target) && !fontPickerBtn.contains(e.target)) closeFontPicker();
+        });
+        document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeFontPicker(); });
+        window.addEventListener('resize', closeFontPicker);
+        window.addEventListener('scroll', (e) => { if (!fontPickerList.contains(e.target)) closeFontPicker(); }, true);
+        syncFontPickerLabel();
+    }
+
+    formatFont.addEventListener('change', async () => {
+        const entry = getTextFontEntry(formatFont.value);
         const target = getActiveTextElement();
-        if (target) target.style.fontFamily = formatFont.value;
+        if (target) {
+            target.style.fontFamily = entry.css;
+            ensureWebFontStyles();
+            await ensureFontsForTexts([{
+                fontFamily: entry.css,
+                isBold: target.style.fontWeight === 'bold',
+                isItalic: target.style.fontStyle === 'italic',
+                text: target.innerText || 'Aa'
+            }]);
+        }
+        syncFontPickerLabel();
     });
+    initTextFontPicker();
 
     alignBtns.forEach(btn => {
         btn.addEventListener('click', (e) => {
@@ -6760,6 +7452,7 @@ const initOrganisePdfTool = () => {
             updateProgress(8, "Freeing memory for export...");
 
             await ResourceManager.suspendPdfJsDocsForExport();
+            await ensureFontsForTexts(pagesState.reduce((acc, p) => acc.concat(p.texts || []), []));
             await yieldToMain();
 
             if (globalWmToggle && globalWmToggle.checked) {
@@ -6865,7 +7558,7 @@ const initOrganisePdfTool = () => {
                 exportBtn.disabled = false;
                 exportBtn.innerText = "Export Again";
 
-                if (window.confetti) {
+                if (window.confetti && !DEVICE_PROFILE.isLowEnd) {
                     window.confetti({ particleCount: 150, spread: 80, origin: { y: 0.6 }, colors: ['#00e676', '#b2ebf2', '#ffffff'] });
                 }
                 showToast('PDF exported successfully!');
@@ -6932,8 +7625,12 @@ const initOrganisePdfTool = () => {
                         const ctx = canvas.getContext("2d");
                         canvas.width = Math.floor(viewport.width * outputScale);
                         canvas.height = Math.floor(viewport.height * outputScale);
-                        canvas.style.width = Math.floor(viewport.width) + "px";
-                        canvas.style.height = Math.floor(viewport.height) + "px";
+                        // Keep the CSS box in the page's true aspect ratio even when max-width caps the width (prevents squashed/stretched previews)
+                        const cssW = Math.min(Math.floor(viewport.width), 560);
+                        const cssH = Math.max(1, Math.round(viewport.height * (cssW / viewport.width)));
+                        canvas.style.width = cssW + "px";
+                        canvas.style.height = cssH + "px";
+                        canvas.style.minHeight = "0px"; // the 260px min-height is only a placeholder; it would stretch short/wide pages
 
                         await page.render({
                             canvasContext: ctx,
@@ -6970,6 +7667,7 @@ const initOrganisePdfTool = () => {
                     canvas.style.width = "100%";
                     canvas.style.maxWidth = "560px";
                     canvas.style.minHeight = "260px";
+                    canvas.style.flexShrink = "0"; // column-flex container has max-height: never let the flex layout squash the pages
                     canvas.style.border = "1px solid #00e676";
                     canvas.style.borderRadius = "5px";
                     canvas.style.marginBottom = "10px";
@@ -7004,7 +7702,7 @@ const initOrganisePdfTool = () => {
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
-            setTimeout(() => URL.revokeObjectURL(url), 300);
+            setTimeout(() => URL.revokeObjectURL(url), 30000);
 
             setTimeout(() => {
                 if (window.triggerGlobalRatingPopup) window.triggerGlobalRatingPopup();
